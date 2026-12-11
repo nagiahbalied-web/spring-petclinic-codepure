@@ -1,0 +1,95 @@
+name: Codepure Security Scan
+
+on:
+  # 1. Run pipeline if it's a Pull Request
+  pull_request:
+    types: [opened, synchronize, reopened]
+  # 2. Run pipeline if someone pushes/merges directly to the default branch
+  push:
+    branches: [ "main", "master" ]
+
+jobs:
+  codepure_devsecops_gate:
+    name: Codepure Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Trigger Codepure API
+        id: codepure-scan
+        run: |
+          echo " Triggering Codepure DevSecOps Scan..."
+          
+          if [ -z "${{ secrets.CODEPURE_API_TOKEN }}" ]; then
+            echo " ERROR: CODEPURE_API_TOKEN is missing! Please add it to your GitHub Repository Secrets."
+            exit 1
+          fi
+          
+          # Dynamically map GitHub context variables for PRs vs Pushes
+          BRANCH_NAME="${{ github.head_ref || github.ref_name }}"
+          BASE_BRANCH="${{ github.base_ref || github.event.repository.default_branch }}"
+          COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+
+          # Using the ngrok URL provided from your GitLab config
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "codepure.com/api/devsecops/scan/trigger" \
+            -H "Authorization: Token ${{ secrets.CODEPURE_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "project_id": "'"${{ github.repository_id }}"'",
+              "repo_name": "'"${{ github.repository }}"'",
+              "branch": "'"$BRANCH_NAME"'",
+              "base_branch": "'"$BASE_BRANCH"'",
+              "commit_hash": "'"$COMMIT_SHA"'",
+              "provider": "github",
+              "triggered_by": "'"${{ github.actor }}"'"
+            }')
+            
+          HTTP_STATUS=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n -1)
+          
+          if [ "$HTTP_STATUS" -ne 200 ]; then
+             echo " FATAL: Failed to reach Codepure API (Status: $HTTP_STATUS)"
+             echo "Response: $BODY"
+             exit 1
+          fi
+
+          # Parse JSON response securely using jq (pre-installed on ubuntu-latest)
+          API_STATUS=$(echo "$BODY" | jq -r '.status')
+          API_MSG=$(echo "$BODY" | jq -r '.message')
+          MD_SUMMARY=$(echo "$BODY" | jq -r '.markdown_summary')
+
+          # Save the Markdown summary to a file
+          echo "$MD_SUMMARY" > codepure_report.md
+
+          #  GitHub Exclusive: Render Markdown directly on the Action Summary UI
+          echo "$MD_SUMMARY" >> $GITHUB_STEP_SUMMARY
+
+          # Print the Markdown directly to the Job Log
+          echo ""
+          echo "========================================================"
+          cat codepure_report.md
+          echo "========================================================"
+          echo ""
+
+          # Output Logic
+          if [ "$API_STATUS" == "blocked" ]; then
+            # The ::error syntax creates a red annotation in the PR
+            echo "::error title=Security Gate Failed::$API_MSG"
+            echo " SECURITY GATE FAILED: $API_MSG"
+            exit 1
+          fi
+
+          if [ "$API_STATUS" == "warn" ]; then
+            # The ::warning syntax creates a yellow annotation in the PR, but allows the merge
+            echo "::warning title=Audit Warning::$API_MSG"
+            echo " AUDIT WARNING: $API_MSG"
+            exit 0
+          fi
+          
+          echo "Security Check Passed cleanly (or was skipped by policy)."
+
+      - name: Upload Report Artifact
+        if: always() # Upload artifact even if the security gate blocks the merge
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codepure DevSecOps Report
+          path: codepure_report.md
