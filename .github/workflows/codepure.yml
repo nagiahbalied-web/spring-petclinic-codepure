@@ -12,15 +12,15 @@ jobs:
     steps:
       - name: Trigger Codepure API
         run: |
-          if [ -z "${{ secrets.CODEPURE_TOKEN }}" ]; then
-            echo "🚨 ERROR: CODEPURE_TOKEN is missing! Please add it to your GitHub Repository Secrets."
+          if [ -z "${{ secrets.CODEPURE_API_TOKEN }}" ]; then
+            echo "🚨 ERROR: CODEPURE_API_TOKEN is missing! Please add it to your GitHub Repository Secrets."
             exit 1
           fi
 
           echo "🚀 Triggering Codepure DevSecOps Scan for branch: ${{ github.ref_name }}..."
 
           RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "https://app.codepure.com/api/devsecops/scan/trigger" \
-            -H "Authorization: Token ${{ secrets.CODEPURE_TOKEN }}" \
+            -H "Authorization: Token ${{ secrets.CODEPURE_API_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d '{
               "project_id": "${{ github.repository_id }}",
@@ -69,7 +69,7 @@ jobs:
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             sleep 15
             POLL=$(curl -s "https://app.codepure.com/api/scans/by-id?scan_id=$SCAN_ID" \
-              -H "Authorization: Token ${{ secrets.CODEPURE_TOKEN }}")
+              -H "Authorization: Token ${{ secrets.CODEPURE_API_TOKEN }}")
             GATE=$(echo "$POLL" | tr ',' '\n' | grep '"gate_status"' | head -n1 | cut -d'"' -f4)
             case "$GATE" in
               allowed|warn|blocked|error) break ;;
