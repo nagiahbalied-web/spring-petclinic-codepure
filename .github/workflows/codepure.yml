@@ -1,117 +1,98 @@
-name: Codepure Security Scan
-
+name: Codepure DevSecOps Gate
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
   push:
-    branches: [ "main", "master" ]
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
 
 jobs:
-  codepure_devsecops_gate:
-    name: Codepure Scan
+  codepure_scan:
+    name: Run Vulnerability Scan
     runs-on: ubuntu-latest
-
     steps:
       - name: Trigger Codepure API
         run: |
-          echo "🚀 Triggering Codepure DevSecOps Scan..."
-
-          if [ -z "${{ secrets.CODEPURE_API_TOKEN }}" ]; then
-            echo "🚨 ERROR: CODEPURE_API_TOKEN is missing! Please add it to your GitHub Repository Secrets."
+          if [ -z "${{ secrets.CODEPURE_TOKEN }}" ]; then
+            echo "🚨 ERROR: CODEPURE_TOKEN is missing! Please add it to your GitHub Repository Secrets."
             exit 1
           fi
 
-          API_BASE="https://app.codepure.com"
-          AUTH="Authorization: Token ${{ secrets.CODEPURE_API_TOKEN }}"
+          echo "🚀 Triggering Codepure DevSecOps Scan for branch: ${{ github.ref_name }}..."
 
-          BRANCH_NAME="${{ github.head_ref || github.ref_name }}"
-          BASE_BRANCH="${{ github.base_ref || github.event.repository.default_branch }}"
-          COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$API_BASE/api/devsecops/scan/trigger" \
-            -H "$AUTH" \
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "https://app.codepure.com/api/devsecops/scan/trigger" \
+            -H "Authorization: Token ${{ secrets.CODEPURE_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d '{
-              "project_id": "'"${{ github.repository }}"'",
-              "repo_name": "'"${{ github.repository }}"'",
-              "branch": "'"$BRANCH_NAME"'",
-              "base_branch": "'"$BASE_BRANCH"'",
-              "commit_hash": "'"$COMMIT_SHA"'",
+              "project_id": "${{ github.repository_id }}",
+              "repo_name": "${{ github.repository }}",
+              "branch": "${{ github.ref_name }}",
+              "commit_hash": "${{ github.sha }}",
               "provider": "github",
-              "triggered_by": "'"${{ github.actor }}"'"
+              "triggered_by": "${{ github.actor }}"
             }')
-
+          
           HTTP_STATUS=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | head -n -1)
 
+          if [ "$HTTP_STATUS" = "402" ]; then
+             echo "🚨 Codepure scan quota exhausted. Upgrade your plan to keep gating this repo."
+             echo "$BODY"
+             exit 1
+          fi
+
           if [ "$HTTP_STATUS" -ne 200 ] && [ "$HTTP_STATUS" -ne 202 ]; then
-            echo "🚨 FATAL: Failed to reach Codepure API (Status: $HTTP_STATUS)"
-            echo "Response: $BODY"
+             echo "🚨 FATAL: Failed to reach Codepure API (Status: $HTTP_STATUS)"
+             exit 1
+          fi
+
+          # The branch is not in this project's Audit or Protected list, so no scan
+          # ran. That is NOT a passing security gate — it is simply not gated.
+          if echo "$BODY" | grep -q '"status":"skipped"'; then
+            echo "⏭️ Codepure did not scan this branch (not configured for Audit or Protection). No gate was evaluated."
+            exit 0
+          fi
+
+          SCAN_ID=$(echo "$BODY" | tr ',' '\n' | grep '"scan_id"' | head -n1 | cut -d'"' -f4)
+          if [ -z "$SCAN_ID" ]; then
+            echo "🚨 FATAL: Codepure did not return a scan id."
+            echo "$BODY"
             exit 1
           fi
 
-          DASHBOARD_URL=$(echo "$BODY" | jq -r '.dashboard_url // empty')
-          POLL_URL=$(echo "$BODY" | jq -r '.poll_url // empty')
-          [ -n "$DASHBOARD_URL" ] && echo "🔗 Full results: $DASHBOARD_URL"
-
-          # Wait until Codepure decides the gate (every 15s, up to 30 minutes)
-          GATE=""
-          GATE_MSG=""
-          COUNTS="{}"
-          if [ -n "$POLL_URL" ]; then
-            for i in $(seq 1 120); do
-              sleep 15
-              BODY=$(curl -s "$API_BASE$POLL_URL" -H "$AUTH")
-              DECIDED=$(echo "$BODY" | jq -r '.data.gate_decided // false')
-              SCAN_STATE=$(echo "$BODY" | jq -r '.data.status // empty')
-              GATE=$(echo "$BODY" | jq -r '.data.gate_status // empty')
-              echo "⏳ Check $i: scan = $SCAN_STATE, gate = $GATE"
-              if [ "$DECIDED" = "true" ]; then
-                break
-              fi
-            done
-            GATE_MSG=$(echo "$BODY" | jq -r '.data.gate_message // empty')
-            COUNTS=$(echo "$BODY" | jq -c '.data.summary_counts // {}')
-          else
-            GATE=$(echo "$BODY" | jq -r '.status // empty')
-            GATE_MSG=$(echo "$BODY" | jq -r '.message // empty')
-          fi
-
-          echo "📄 Final response: $BODY"
-
-          {
-            echo "## 🛡️ Codepure Security Gate"
-            echo ""
-            echo "**Gate result:** \`$GATE\`"
-            [ -n "$GATE_MSG" ] && echo "" && echo "$GATE_MSG"
-            echo ""
-            echo "**Findings summary:** \`$COUNTS\`"
-            [ -n "$DASHBOARD_URL" ] && echo "" && echo "[🔗 Open full results in Codepure]($DASHBOARD_URL)"
-          } > codepure_report.md
-
-          cat codepure_report.md >> $GITHUB_STEP_SUMMARY
-          echo "========================================================"
-          cat codepure_report.md
-          echo "========================================================"
+          # The scan runs asynchronously; poll the gate until it reaches a verdict.
+          # gate_status is one of: pending | allowed | warn | blocked | error.
+          # ONLY "allowed" and "warn" let the build through — anything else,
+          # including a timeout, fails closed.
+          echo "⏳ Waiting for the Codepure security gate (scan $SCAN_ID)..."
+          GATE="pending"
+          DEADLINE=$(( $(date +%s) + ${CODEPURE_GATE_TIMEOUT:-1800} ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            sleep 15
+            POLL=$(curl -s "https://app.codepure.com/api/scans/by-id?scan_id=$SCAN_ID" \
+              -H "Authorization: Token ${{ secrets.CODEPURE_TOKEN }}")
+            GATE=$(echo "$POLL" | tr ',' '\n' | grep '"gate_status"' | head -n1 | cut -d'"' -f4)
+            case "$GATE" in
+              allowed|warn|blocked|error) break ;;
+            esac
+            echo "   … still running (gate: ${GATE:-pending})"
+          done
 
           case "$GATE" in
-            blocked|failed|fail|block)
-              echo "::error title=Security Gate Failed::${GATE_MSG:-Vulnerabilities exceed the policy threshold.}"
-              exit 1 ;;
-            warn|warning)
-              echo "::warning title=Audit Warning::${GATE_MSG:-Vulnerabilities found on an audit branch.}"
-              exit 0 ;;
-            passed|pass|clean|success|allowed)
+            allowed)
               echo "✅ Security Check Passed cleanly."
-              exit 0 ;;
+              exit 0
+              ;;
+            warn)
+              echo "::warning::AUDIT WARNING: Vulnerabilities exceed threshold, but branch is in Audit Mode. Merge allowed."
+              exit 0
+              ;;
+            blocked)
+              echo "🚨 SECURITY GATE FAILED: SLA violated. Merge blocked!"
+              echo "$POLL" | tr ',' '\n' | grep '"gate_message"' | head -n1
+              exit 1
+              ;;
             *)
-              echo "::warning title=Codepure Gate Undecided::Gate status: '$GATE'. Check full results in Codepure."
-              exit 0 ;;
+              echo "🚨 SECURITY GATE NOT EVALUATED (gate: ${GATE:-pending}). Failing closed."
+              exit 1
+              ;;
           esac
-
-      - name: Upload Report Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Codepure DevSecOps Report
-          path: codepure_report.md
