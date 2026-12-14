@@ -107,7 +107,8 @@ class VisitController {
 
 		owner.addVisit(petId, visit);
 		this.owners.save(owner);
-		redirectAttributes.addFlashAttribute("message", "Your visit had been booked successfully!");;
+		redirectAttributes.addFlashAttribute("message", "Your visit had been booked successfully!");
+		;
 		return "redirect:/owners/{ownerId}";
 	}
 
